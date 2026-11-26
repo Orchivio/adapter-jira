@@ -24,6 +24,9 @@ const (
 	dataCenterScope  = "WRITE"
 	// refreshMargin renews the access token well before it expires.
 	refreshMargin = 10 * time.Minute
+	// defaultTokenLife applies when the token response omits expires_in
+	// (Atlassian access tokens live 1 h), so refresh_after is always set.
+	defaultTokenLife = time.Hour
 )
 
 var cloudIDPattern = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
@@ -69,8 +72,8 @@ func (s *Server) tokenURL() string {
 }
 
 // completeOAuth trades the callback's code for tokens and identifies the
-// connection like the form does: Cloud by the granted site's cloudId, Data
-// Center by serverId.
+// connection like the form does: Cloud by the granted site's host (cloudId
+// only picks the API base), Data Center by serverId.
 func (s *Server) completeOAuth(ctx context.Context, req *pb.CompleteConnectRequest) (*pb.CompleteConnectResponse, error) {
 	if !s.oauthEnabled() {
 		return nil, s.oauthDisabled()
@@ -78,6 +81,9 @@ func (s *Server) completeOAuth(ctx context.Context, req *pb.CompleteConnectReque
 	code := req.GetQuery()["code"]
 	if code == "" {
 		return nil, status.Error(codes.InvalidArgument, "authorization code missing (consent denied?)")
+	}
+	if req.GetQuery()["state"] == "" { // the orchestrator checked it; refuse a callback without one anyway
+		return nil, status.Error(codes.InvalidArgument, "state missing")
 	}
 	cred, err := s.token(ctx, url.Values{"grant_type": {"authorization_code"}, "code": {code}, "redirect_uri": {req.GetRedirectUri()}})
 	if err != nil {
@@ -99,7 +105,7 @@ func (s *Server) completeOAuth(ctx context.Context, req *pb.CompleteConnectReque
 	if c.cred.BotID == "" || c.cred.BotName == "" {
 		return nil, status.Error(codes.Unavailable, "Jira did not return the consenting user's identity")
 	}
-	externalID := c.cred.CloudID
+	externalID := c.base.Host
 	if !s.cloud {
 		var info struct{ ServerID string }
 		if err := c.request(ctx, http.MethodGet, "/serverInfo", nil, nil, &info); err != nil {
@@ -159,8 +165,11 @@ func (s *Server) RefreshCredential(ctx context.Context, req *pb.RefreshCredentia
 	if c.cred.Auth != authOAuth {
 		return req.GetCredential(), nil
 	}
-	if c.cred.Refresh == "" || !s.oauthEnabled() {
-		return nil, status.Error(codes.Unauthenticated, "Jira OAuth credential cannot be refreshed")
+	if c.cred.Refresh == "" {
+		return nil, status.Error(codes.Unauthenticated, "Jira OAuth credential has no refresh token")
+	}
+	if !s.oauthEnabled() { // operator config lost: retry later, do not force re-consent
+		return nil, status.Error(codes.Unavailable, "Jira OAuth is not configured; cannot refresh")
 	}
 	form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {c.cred.Refresh}}
 	if c.cred.RedirectURI != "" {
@@ -217,11 +226,11 @@ func (s *Server) token(ctx context.Context, form url.Values) (credential, error)
 	case decodeErr != nil || body.AccessToken == "":
 		return credential{}, status.Error(codes.Unavailable, "Jira token response without access_token")
 	}
-	cred := credential{Auth: authOAuth, Access: body.AccessToken, Refresh: body.RefreshToken}
+	life := defaultTokenLife
 	if body.ExpiresIn > 0 {
-		cred.Expiry = issued.Add(time.Duration(body.ExpiresIn) * time.Second)
+		life = time.Duration(body.ExpiresIn) * time.Second
 	}
-	return cred, nil
+	return credential{Auth: authOAuth, Access: body.AccessToken, Refresh: body.RefreshToken, Expiry: issued.Add(life)}, nil
 }
 
 // oauthCode keeps only a well-formed OAuth error code (RFC 6749: [a-z_]).

@@ -48,10 +48,7 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest
 	if c.cloud {
 		// The orchestrator ignores it for per-connection hooks; the DC serverId
 		// would cost a call per delivery, so DC leaves it empty.
-		resp.ExternalId = c.base.Host
-		if c.cred.CloudID != "" { // OAuth connections are named by cloudId
-			resp.ExternalId = c.cred.CloudID
-		}
+		resp.ExternalId = c.base.Host // form and OAuth alike
 	}
 	key, err := ticketKey(msg.Issue.Key)
 	if err != nil || !c.ownSite(msg.Issue.Self) {

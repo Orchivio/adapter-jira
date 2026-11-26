@@ -33,14 +33,14 @@ Connecting calls `GET /rest/api/2/myself` (a rejected token fails with `token re
 
 With `JIRA_CLIENT_ID` and a resolvable `JIRA_CLIENT_SECRET_REF`, `GetCapabilities` reports `supports_oauth_connect`; otherwise `BeginConnect` and an OAuth callback are `FAILED_PRECONDITION`. The form stays available. Register the redirect URI `<orchestrator>/oauth/callback/<adapter name>`.
 
-- **Cloud:** Atlassian 3LO (`auth.atlassian.com/authorize`, `audience=api.atlassian.com`, scopes `read:jira-work write:jira-work read:jira-user offline_access`). After the code exchange the adapter reads `api.atlassian.com/oauth/token/accessible-resources`; exactly one site is accepted, several fail with `mehrere Jira-Sites; bitte per Formular verbinden`. `external_id` is the site's `cloudId`, and API calls go to `https://api.atlassian.com/ex/jira/{cloudId}`. Refresh tokens rotate.
+- **Cloud:** Atlassian 3LO (`auth.atlassian.com/authorize`, `audience=api.atlassian.com`, scopes `read:jira-work write:jira-work read:jira-user offline_access`). After the code exchange the adapter reads `api.atlassian.com/oauth/token/accessible-resources`; exactly one site is accepted, several fail with `mehrere Jira-Sites; bitte per Formular verbinden`. `external_id` is the site host, as with the form, so OAuth and form for one site are the same connection and reconnecting switches the kind. The `cloudId` stays in the credential only: API calls go to `https://api.atlassian.com/ex/jira/{cloudId}`. Refresh tokens rotate.
 - **Data Center:** the server's OAuth 2.0 provider (`/rest/oauth2/latest/authorize` and `/token`, scope `WRITE`). `external_id` is the `serverId` from `/rest/api/2/serverInfo`, as with the form.
 
-The credential is `{"auth":"oauth","access","refresh","expiry",...}` with `refresh_after` ten minutes before expiry; form credentials have no `auth` field and keep their token. `RefreshCredential` renews the grant; `invalid_grant` is `UNAUTHENTICATED`, so the orchestrator marks the connection `needs_reauth`. `Disconnect` is a no-op (neither side offers app token revocation); remove the grant in the user's profile.
+The credential is `{"auth":"oauth","access","refresh","expiry",...}` with `refresh_after` ten minutes before expiry; form credentials have no `auth` field and keep their token. `RefreshCredential` renews the grant; `invalid_grant` (or a credential without refresh token) is `UNAUTHENTICATED`, so the orchestrator marks the connection `needs_reauth`; a refresh while OAuth is not configured (lost client id or secret) is `UNAVAILABLE` and retried. Without `expires_in` the token is assumed to live 1 h. The callback must carry `state`. `Disconnect` is a no-op (neither side offers app token revocation); remove the grant in the user's profile.
 
 With OAuth Orchivio acts as the consenting user: that user is the bot, and its own comments and changes are ignored. Consent with a technical user, not a person.
 
-Note: a Cloud form connection is named by its site host, an OAuth one by `cloudId`, so the two do not replace each other; disconnect the form connection before connecting the same site by OAuth.
+Changing the orchestrator's public URL (and so the redirect URI) means re-consenting: Data Center sends the stored `redirect_uri` on every refresh.
 
 ## Events
 

@@ -142,7 +142,7 @@ func TestJiraCloudOAuthComplete(t *testing.T) {
 	expiry := oauthNow.Add(time.Hour)
 	want := credential{Site: "https://acme.atlassian.net", Auth: "oauth", Access: "access-1", Refresh: "refresh-1", Expiry: expiry,
 		CloudID: "cloud-1", BotID: "acc-bot", BotName: "acc-bot"}
-	if !caps.GetSupportsOauthConnect() || resp.GetExternalId() != "cloud-1" || resp.GetLabel() != "acme.atlassian.net (Orchivio Bot)" ||
+	if !caps.GetSupportsOauthConnect() || resp.GetExternalId() != "acme.atlassian.net" || resp.GetLabel() != "acme.atlassian.net (Orchivio Bot)" ||
 		decodeCredential(t, resp.GetCredential()) != want || !resp.GetCredential().GetRefreshAfter().AsTime().Equal(expiry.Add(-10*time.Minute)) {
 		t.Fatalf("CompleteConnect = %v; credential %+v", resp, decodeCredential(t, resp.GetCredential()))
 	}
@@ -265,14 +265,50 @@ func TestJiraFormCredentialStillUsesToken(t *testing.T) {
 	}
 }
 
-func TestJiraCloudOAuthWebhookNamesCloudID(t *testing.T) {
+func TestJiraCloudOAuthWebhookNamesSiteHost(t *testing.T) {
 	s, _ := newCloud(t, atlassianFake(t, `[]`))
 	cred := credentialOf(t, credential{Site: "https://acme.atlassian.net", Auth: "oauth", Access: "access-1", CloudID: "cloud-1", BotID: "acc-bot", BotName: "acc-bot"})
 	body := `{"webhookEvent":"comment_created","issue":{"key":"ABC-2","self":"https://other.atlassian.net/rest/api/2/issue/1"}}`
 
 	resp, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: cred, Body: []byte(body), Secret: webhookSecret, QueryToken: webhookSecret})
 
-	if err != nil || resp.GetExternalId() != "cloud-1" {
+	if err != nil || resp.GetExternalId() != "acme.atlassian.net" {
 		t.Fatalf("HandleWebhook = %v, %v", resp, err)
+	}
+}
+
+func TestJiraOAuthRefreshWithoutConfigIsUnavailable(t *testing.T) {
+	s := newDataCenter(t, dataCenterOAuthFake(t).URL+"/jira") // restarted without JIRA_CLIENT_ID
+	cred := credentialOf(t, credential{Auth: "oauth", Access: "access-1", Refresh: "refresh-1", BotID: "JIRAUSER1", BotName: "orchivio-bot"})
+
+	_, err := s.RefreshCredential(t.Context(), &pb.RefreshCredentialRequest{Credential: cred})
+
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("RefreshCredential = %v; want Unavailable", err)
+	}
+}
+
+func TestJiraOAuthCompleteRequiresState(t *testing.T) {
+	s := withOAuth(t, newDataCenter(t, dataCenterOAuthFake(t).URL+"/jira"))
+
+	_, err := s.CompleteConnect(t.Context(), &pb.CompleteConnectRequest{RedirectUri: redirectURI, Query: map[string]string{"code": "the-code"}})
+
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "state") {
+		t.Fatalf("CompleteConnect = %v; want InvalidArgument state", err)
+	}
+}
+
+func TestJiraOAuthMissingExpiresInDefaultsToAnHour(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"access_token":"access-2","refresh_token":"refresh-2"}`)
+	}))
+	t.Cleanup(fake.Close)
+	s := withOAuth(t, newDataCenter(t, fake.URL))
+	cred := credentialOf(t, credential{Auth: "oauth", Access: "access-1", Refresh: "refresh-1", BotID: "JIRAUSER1", BotName: "orchivio-bot"})
+
+	got, err := s.RefreshCredential(t.Context(), &pb.RefreshCredentialRequest{Credential: cred})
+
+	if err != nil || !got.GetRefreshAfter().AsTime().Equal(oauthNow.Add(50*time.Minute)) {
+		t.Fatalf("RefreshCredential = %v, %v", got, err)
 	}
 }
