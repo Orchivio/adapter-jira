@@ -117,6 +117,11 @@ func (s *Server) StreamEvents(req *pb.StreamEventsRequest, stream pb.TrackerAdap
 // ends the stream with UNAUTHENTICATED.
 func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time, send func(*pb.TrackerEvent) error) error {
 	s.mu.Lock()
+	for id, cur := range s.cursors {
+		if cur.polled.Before(now.Add(-cursorTTL)) {
+			delete(s.cursors, id)
+		}
+	}
 	var earliest time.Time
 	windows := make(map[string]time.Time, len(keys))
 	curs := make(map[string]*pollCursor, len(keys))
@@ -170,11 +175,6 @@ func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time,
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, cur := range s.cursors {
-		if cur.polled.Before(now.Add(-cursorTTL)) {
-			delete(s.cursors, id)
-		}
-	}
 	for _, cur := range curs {
 		if now.After(cur.watermark) {
 			cur.watermark = now
