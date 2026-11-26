@@ -169,7 +169,7 @@ func TestCompleteConnectRejectedTokenNeverEchoes(t *testing.T) {
 
 func TestFormOnlyConnectionLifecycle(t *testing.T) {
 	s := newDataCenter(t, "https://jira.example.test")
-	if _, err := s.BeginConnect(t.Context(), &pb.BeginConnectRequest{}); status.Code(err) != codes.Unimplemented {
+	if _, err := s.BeginConnect(t.Context(), &pb.BeginConnectRequest{}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("BeginConnect = %v", err)
 	}
 	cred := dcCredential(t)

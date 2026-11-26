@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	pb "github.com/orchivio/orchestrator/contract/gen/orchivio/plugin/v1"
+	"github.com/orchivio/orchestrator/contract/secretref"
 	"google.golang.org/grpc"
 
 	"github.com/orchivio/adapter-jira/internal/adapter"
@@ -34,12 +36,30 @@ func env(name, def string) string {
 	return def
 }
 
+// oauthSecret resolves JIRA_CLIENT_SECRET_REF when JIRA_CLIENT_ID is set;
+// without a client id, OAuth connect is off and the form remains.
+func oauthSecret(resolver secretref.Env) (string, error) {
+	if os.Getenv("JIRA_CLIENT_ID") == "" {
+		return "", nil
+	}
+	secret, err := resolver.Resolve(os.Getenv("JIRA_CLIENT_SECRET_REF"))
+	if err != nil {
+		return "", errors.New("JIRA_CLIENT_SECRET_REF: " + err.Error())
+	}
+	return secret, nil
+}
+
 func run() error {
 	interval, err := time.ParseDuration(env("JIRA_POLL_INTERVAL", "30s"))
 	if err != nil {
 		return err
 	}
-	srv, err := adapter.New(adapter.Config{Deployment: os.Getenv("JIRA_DEPLOYMENT"), URL: os.Getenv("JIRA_URL"), PollInterval: interval})
+	clientSecret, err := oauthSecret(secretref.Env{Lookup: os.LookupEnv})
+	if err != nil {
+		return err
+	}
+	srv, err := adapter.New(adapter.Config{Deployment: os.Getenv("JIRA_DEPLOYMENT"), URL: os.Getenv("JIRA_URL"), PollInterval: interval,
+		ClientID: os.Getenv("JIRA_CLIENT_ID"), ClientSecret: clientSecret})
 	if err != nil {
 		return err
 	}

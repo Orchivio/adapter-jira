@@ -1,6 +1,6 @@
 # Orchivio Jira adapter
 
-A `plugin.v1` tracker adapter for Jira Data Center 11 and Jira Cloud. Tenants connect their own technical user by form; the adapter keeps no tenant access itself, every call carries the connection's credential.
+A `plugin.v1` tracker adapter for Jira Data Center 11 and Jira Cloud. Tenants connect their own technical user by form or, when configured, by OAuth; the adapter keeps no tenant access itself, every call carries the connection's credential.
 
 - **Data Center:** one process per instance (`JIRA_URL`), personal access token as Bearer.
 - **Cloud:** one process for all sites; the site comes from the connection and must be `https://<name>.atlassian.net`. API token plus e-mail as Basic auth.
@@ -15,6 +15,8 @@ Register each process under its own name in the orchestrator's `ORCHIVIO_ADAPTER
 | `JIRA_URL` | Data Center base URL including any context path; required for `datacenter`, must be empty for `cloud` |
 | `JIRA_POLL_INTERVAL` | Go duration, default `30s` |
 | `ORCHIVIO_GRPC_ADDR` | gRPC listen address, default `127.0.0.1:7301` |
+| `JIRA_CLIENT_ID` | Optional. OAuth client id (Cloud: Atlassian 3LO app; Data Center: incoming application link). Enables OAuth connect |
+| `JIRA_CLIENT_SECRET_REF` | The client secret as a secret reference (`env://NAME` or `file:///path`); required when `JIRA_CLIENT_ID` is set |
 
 ## Connection form (tenant)
 
@@ -26,6 +28,19 @@ Register each process under its own name in the orchestrator's `ORCHIVIO_ADAPTER
 | `jql` | optional | optional |
 
 Connecting calls `GET /rest/api/2/myself` (a rejected token fails with `token rejected`, the value is never echoed), lets Jira parse a custom `jql` (`search` with `maxResults=1` and `fields=key`, since Cloud `/search/jql` may reject `maxResults=0`; a rejection fails with `field jql: rejected by Jira`) and calls `GET /rest/api/2/serverInfo`. The connection's `external_id` is the Data Center `serverId` or the Cloud site host; its label is `<host> (<technical user>)`. A token rejected later (HTTP 401) makes every call fail with `UNAUTHENTICATED`, and the orchestrator marks the connection `needs_reauth`.
+
+## OAuth (optional)
+
+With `JIRA_CLIENT_ID` and a resolvable `JIRA_CLIENT_SECRET_REF`, `GetCapabilities` reports `supports_oauth_connect`; otherwise `BeginConnect` and an OAuth callback are `FAILED_PRECONDITION`. The form stays available. Register the redirect URI `<orchestrator>/oauth/callback/<adapter name>`.
+
+- **Cloud:** Atlassian 3LO (`auth.atlassian.com/authorize`, `audience=api.atlassian.com`, scopes `read:jira-work write:jira-work read:jira-user offline_access`). After the code exchange the adapter reads `api.atlassian.com/oauth/token/accessible-resources`; exactly one site is accepted, several fail with `mehrere Jira-Sites; bitte per Formular verbinden`. `external_id` is the site's `cloudId`, and API calls go to `https://api.atlassian.com/ex/jira/{cloudId}`. Refresh tokens rotate.
+- **Data Center:** the server's OAuth 2.0 provider (`/rest/oauth2/latest/authorize` and `/token`, scope `WRITE`). `external_id` is the `serverId` from `/rest/api/2/serverInfo`, as with the form.
+
+The credential is `{"auth":"oauth","access","refresh","expiry",...}` with `refresh_after` ten minutes before expiry; form credentials have no `auth` field and keep their token. `RefreshCredential` renews the grant; `invalid_grant` is `UNAUTHENTICATED`, so the orchestrator marks the connection `needs_reauth`. `Disconnect` is a no-op (neither side offers app token revocation); remove the grant in the user's profile.
+
+With OAuth Orchivio acts as the consenting user: that user is the bot, and its own comments and changes are ignored. Consent with a technical user, not a person.
+
+Note: a Cloud form connection is named by its site host, an OAuth one by `cloudId`, so the two do not replace each other; disconnect the form connection before connecting the same site by OAuth.
 
 ## Events
 

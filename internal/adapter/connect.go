@@ -18,13 +18,22 @@ import (
 // credential is what the orchestrator stores per tenant connection. BotID is
 // the technical user's immutable id (Cloud accountId, DC user key); BotName is
 // the name used in mentions (Cloud accountId, DC username).
+//
+// An OAuth credential (Auth "oauth") carries the grant instead of Token and,
+// on Cloud, the site's CloudID; API calls then go through api.atlassian.com.
 type credential struct {
-	Site    string `json:"site"`
-	Email   string `json:"email,omitempty"`
-	Token   string `json:"token"`
-	JQL     string `json:"jql,omitempty"`
-	BotID   string `json:"botId"`
-	BotName string `json:"botName"`
+	Site        string    `json:"site"`
+	Email       string    `json:"email,omitempty"`
+	Token       string    `json:"token,omitempty"`
+	JQL         string    `json:"jql,omitempty"`
+	Auth        string    `json:"auth,omitempty"` // "" (token) or "oauth"
+	Access      string    `json:"access,omitempty"`
+	Refresh     string    `json:"refresh,omitempty"`
+	Expiry      time.Time `json:"expiry,omitzero"`
+	CloudID     string    `json:"cloudId,omitempty"`
+	RedirectURI string    `json:"redirectUri,omitempty"` // Data Center sends it on refresh
+	BotID       string    `json:"botId"`
+	BotName     string    `json:"botName"`
 }
 
 // cloudSite is the only Jira Cloud site shape a tenant may connect to; it
@@ -56,16 +65,24 @@ var (
 type conn struct {
 	http   *http.Client
 	markup Markup
-	base   *url.URL
+	base   *url.URL // the site: browse links, webhook site check
+	api    *url.URL // API base when it differs from base (Cloud OAuth)
 	cloud  bool
 	cred   credential
 }
 
 func (c conn) request(ctx context.Context, method, path string, query url.Values, in, out any) error {
-	return request(ctx, c.http, c.base, "/rest/api/2"+path, method, query, func(r *http.Request) {
-		if c.cloud {
+	base := c.base
+	if c.api != nil {
+		base = c.api
+	}
+	return request(ctx, c.http, base, "/rest/api/2"+path, method, query, func(r *http.Request) {
+		switch {
+		case c.cred.Auth == authOAuth:
+			r.Header.Set("Authorization", "Bearer "+c.cred.Access)
+		case c.cloud:
 			r.SetBasicAuth(c.cred.Email, c.cred.Token)
-		} else {
+		default:
 			r.Header.Set("Authorization", "Bearer "+c.cred.Token)
 		}
 	}, in, out)
@@ -105,27 +122,34 @@ func (s *Server) connection(pc *pb.Credential) (conn, error) {
 	if len(pc.GetData()) == 0 {
 		return conn{}, status.Error(codes.InvalidArgument, "credential required")
 	}
-	if json.Unmarshal(pc.GetData(), &cred) != nil || cred.Token == "" || cred.BotID == "" {
+	if json.Unmarshal(pc.GetData(), &cred) != nil || cred.BotID == "" {
+		return conn{}, status.Error(codes.InvalidArgument, "credential malformed")
+	}
+	oauth := cred.Auth == authOAuth
+	if (oauth && cred.Access == "") || (!oauth && (cred.Auth != "" || cred.Token == "")) {
 		return conn{}, status.Error(codes.InvalidArgument, "credential malformed")
 	}
 	c := conn{http: s.http, markup: s.markup, base: s.base, cloud: s.cloud, cred: cred}
 	if s.cloud {
 		site, ok := normalizeCloudSite(cred.Site)
-		if !ok || cred.Email == "" {
+		if !ok || (!oauth && cred.Email == "") || (oauth && !cloudIDPattern.MatchString(cred.CloudID)) {
 			return conn{}, status.Error(codes.InvalidArgument, "credential malformed")
 		}
 		c.base, _ = url.Parse(site)
+		if oauth {
+			c.api = cloudAPI(cred.CloudID)
+		}
 	}
 	return c, nil
 }
 
-func (s *Server) BeginConnect(context.Context, *pb.BeginConnectRequest) (*pb.BeginConnectResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "Jira connects by form; use CompleteConnect with fields")
-}
-
-// CompleteConnect checks the technical user's token and returns the stored
-// credential. Errors name the field, never its value.
+// CompleteConnect finishes the OAuth flow when the callback query is set.
+// Otherwise (form) it checks the technical user's token and returns the
+// stored credential. Errors name the field, never its value.
 func (s *Server) CompleteConnect(ctx context.Context, req *pb.CompleteConnectRequest) (*pb.CompleteConnectResponse, error) {
+	if len(req.GetQuery()) != 0 {
+		return s.completeOAuth(ctx, req)
+	}
 	fields := req.GetFields()
 	fieldDefs := dataCenterFields
 	if s.cloud {
@@ -180,20 +204,6 @@ func (s *Server) CompleteConnect(ctx context.Context, req *pb.CompleteConnectReq
 		Label:      c.base.Host + " (" + me.DisplayName + ")",
 		ExternalId: externalID,
 	}, nil
-}
-
-// RefreshCredential returns the static token unchanged; a revoked token shows
-// up as UNAUTHENTICATED on the next call.
-func (s *Server) RefreshCredential(_ context.Context, req *pb.RefreshCredentialRequest) (*pb.Credential, error) {
-	if _, err := s.connection(req.GetCredential()); err != nil {
-		return nil, err
-	}
-	return req.GetCredential(), nil
-}
-
-// Disconnect has nothing to revoke: the tenant owns the token.
-func (s *Server) Disconnect(context.Context, *pb.DisconnectRequest) (*pb.DisconnectResponse, error) {
-	return &pb.DisconnectResponse{}, nil
 }
 
 // CheckAccess denies project keys the technical user cannot see.
