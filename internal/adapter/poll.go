@@ -19,8 +19,13 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Overlap covers Jira's minute-resolution JQL dates and delayed indexing.
-const overlap = 2 * time.Minute
+const (
+	// overlap covers Jira's minute-resolution JQL dates and delayed indexing.
+	overlap = 2 * time.Minute
+	// cursorTTL drops the read state of a project key no stream polled for this
+	// long; a stream that reconnects sooner resumes where the old one stopped.
+	cursorTTL = time.Hour
+)
 
 type jiraTime struct{ time.Time }
 
@@ -43,8 +48,8 @@ func (t *jiraTime) UnmarshalJSON(raw []byte) error {
 type cursorKey struct{ site, bot, project string }
 
 type pollCursor struct {
-	started, watermark time.Time
-	seen               map[string]time.Time
+	started, watermark, polled time.Time
+	seen                       map[string]time.Time
 }
 
 type datedEvent struct {
@@ -122,6 +127,7 @@ func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time,
 			cur = &pollCursor{started: now, watermark: now, seen: make(map[string]time.Time)}
 			s.cursors[id] = cur
 		}
+		cur.polled = now
 		curs[key] = cur
 		window := cur.watermark.Add(-overlap)
 		if cur.started.After(window) {
@@ -146,21 +152,29 @@ func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time,
 	slices.SortStableFunc(events, func(a, b datedEvent) int { return a.at.Compare(b.at) })
 	for _, item := range events {
 		cur, id := curs[item.event.GetProjectKey()], item.event.GetExternalId()
-		s.mu.Lock()
+		s.mu.Lock() // claim before sending, so a parallel stream of the same key cannot send it too
 		_, seen := cur.seen[id]
+		if !seen {
+			cur.seen[id] = item.at
+		}
 		s.mu.Unlock()
 		if seen {
 			continue
 		}
 		if err := send(item.event); err != nil {
+			s.mu.Lock()
+			delete(cur.seen, id) // not delivered: the next poll sends it again
+			s.mu.Unlock()
 			return err
 		}
-		s.mu.Lock()
-		cur.seen[id] = item.at
-		s.mu.Unlock()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for id, cur := range s.cursors {
+		if cur.polled.Before(now.Add(-cursorTTL)) {
+			delete(s.cursors, id)
+		}
+	}
 	for _, cur := range curs {
 		if now.After(cur.watermark) {
 			cur.watermark = now

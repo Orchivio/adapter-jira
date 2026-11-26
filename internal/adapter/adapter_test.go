@@ -486,3 +486,86 @@ func TestDataCenterPollMatchesBotKeyAndMention(t *testing.T) {
 		t.Fatalf("plain comment = %v", e)
 	}
 }
+
+// commentServer is a Data Center fake with one issue ABC-2 holding one fresh
+// comment; issueStatus overrides the answer of the issue's changelog request.
+func commentServer(t *testing.T, fresh string, issueStatus int) *httptest.Server {
+	t.Helper()
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rest/api/2/search":
+			fmt.Fprint(w, `{"issues":[{"key":"ABC-2"}],"total":1}`)
+		case "/rest/api/2/issue/ABC-2":
+			if issueStatus != 0 {
+				w.WriteHeader(issueStatus)
+				return
+			}
+			fmt.Fprint(w, `{"key":"ABC-2","changelog":{"total":0,"histories":[]}}`)
+		case "/rest/api/2/issue/ABC-2/comment":
+			fmt.Fprintf(w, `{"total":1,"comments":[{"id":"5","created":%q,"author":{"key":"JIRAUSER9","name":"jdoe"},"body":"hi"}]}`, fresh)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fake.Close)
+	return fake
+}
+
+func TestPollEndsWithUnauthenticatedWhenIssueRead401s(t *testing.T) {
+	start := time.Date(2026, 11, 24, 10, 15, 0, 0, time.UTC)
+	s := newDataCenter(t, commentServer(t, start.Add(time.Second).Format(time.RFC3339), http.StatusUnauthorized).URL)
+	c, err := s.connection(dcCredential(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = s.poll(t.Context(), c, []string{"ABC"}, start, func(*pb.TrackerEvent) error { return nil })
+
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("poll = %v; want Unauthenticated", err)
+	}
+}
+
+func TestPollResendsEventWhoseSendFailed(t *testing.T) {
+	start := time.Date(2026, 11, 24, 10, 15, 0, 0, time.UTC)
+	s := newDataCenter(t, commentServer(t, start.Add(time.Second).Format(time.RFC3339), 0).URL)
+	c, err := s.connection(dcCredential(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := fmt.Errorf("client gone")
+	if err := s.poll(t.Context(), c, []string{"ABC"}, start, func(*pb.TrackerEvent) error { return broken }); err != broken {
+		t.Fatalf("first poll = %v; want the send error", err)
+	}
+	var ids []string
+
+	err = s.poll(t.Context(), c, []string{"ABC"}, start.Add(30*time.Second), func(e *pb.TrackerEvent) error {
+		ids = append(ids, e.GetExternalId())
+		return nil
+	})
+
+	if err != nil || !reflect.DeepEqual(ids, []string{"comment:5"}) {
+		t.Fatalf("second poll = %v, events %v; want comment:5 again", err, ids)
+	}
+}
+
+func TestPollPrunesCursorsOfEndedStreams(t *testing.T) {
+	start := time.Date(2026, 11, 24, 10, 15, 0, 0, time.UTC)
+	s := newDataCenter(t, commentServer(t, start.Add(time.Second).Format(time.RFC3339), 0).URL)
+	c, err := s.connection(dcCredential(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	noop := func(*pb.TrackerEvent) error { return nil }
+	if err := s.poll(t.Context(), c, []string{"ABC"}, start, noop); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.poll(t.Context(), c, []string{"XYZ"}, start.Add(cursorTTL+time.Minute), noop); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, kept := s.cursors[cursorKey{c.base.String(), c.cred.BotID, "ABC"}]; kept || len(s.cursors) != 1 {
+		t.Fatalf("cursors = %v; want only XYZ after ABC went unpolled for longer than %v", s.cursors, cursorTTL)
+	}
+}
