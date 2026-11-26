@@ -32,7 +32,7 @@ func webhookFake(t *testing.T, fresh string) *httptest.Server {
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rest/api/2/serverInfo":
-			fmt.Fprint(w, `{"serverId":"SRV-1"}`)
+			t.Error("webhook called serverInfo")
 		case "/rest/api/2/search":
 			fmt.Fprint(w, `{"issues":[{"key":"ABC-2"}],"total":1}`)
 		case "/rest/api/2/issue/ABC-2":
@@ -102,7 +102,7 @@ func TestJiraWebhookHMAC(t *testing.T) {
 	}
 
 	resp, err := s.HandleWebhook(t.Context(), req(webhookSecret, sign(webhookSecret, body)))
-	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "comment:8" || resp.GetExternalId() != "SRV-1" {
+	if err != nil || len(resp.GetEvents()) != 1 || resp.GetEvents()[0].GetExternalId() != "comment:8" || resp.GetExternalId() != "" {
 		t.Fatalf("valid HMAC = %v, %v", resp, err)
 	}
 	for name, r := range map[string]*pb.HandleWebhookRequest{
@@ -219,5 +219,41 @@ func TestPollIntervalOverride(t *testing.T) {
 
 	if err := <-done; err != nil || got != 300*time.Second {
 		t.Fatalf("StreamEvents = %v, wait %v; want 5m", err, got)
+	}
+}
+
+func TestJiraWebhookJQLCheckFailures(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		want   codes.Code
+	}{
+		"server error":   {http.StatusBadGateway, codes.Unavailable},
+		"token rejected": {http.StatusUnauthorized, codes.Unauthenticated},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(fake.Close)
+			s := newDataCenter(t, fake.URL)
+			cred := credentialOf(t, credential{Token: fakeToken, BotID: "JIRAUSER1", BotName: "orchivio-bot", JQL: "labels = bot"})
+
+			_, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: cred, Body: []byte(assignBody), Secret: webhookSecret, QueryToken: webhookSecret})
+
+			if status.Code(err) != tc.want || strings.Contains(err.Error(), "labels") || strings.Contains(err.Error(), fakeToken) {
+				t.Fatalf("HandleWebhook = %v; want %v without JQL or token", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestJiraWebhookAcceptsCredentialsField(t *testing.T) {
+	s := newDataCenter(t, webhookFake(t, time.Now().Format(time.RFC3339)).URL)
+
+	resp, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: dcCredential(t), Credentials: []*pb.Credential{dcCredential(t)},
+		Body: []byte(commentBody), Secret: webhookSecret, QueryToken: webhookSecret})
+
+	if err != nil || len(resp.GetEvents()) != 1 {
+		t.Fatalf("HandleWebhook = %v, %v", resp, err)
 	}
 }

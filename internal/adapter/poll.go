@@ -357,7 +357,7 @@ func (c conn) assignment(key string, ch change) *pb.TrackerEvent {
 		return nil
 	}
 	for _, item := range ch.Items {
-		if !strings.EqualFold(item.Field, "assignee") && item.FieldID != "assignee" || item.To == item.From {
+		if (!strings.EqualFold(item.Field, "assignee") && item.FieldID != "assignee") || item.To == item.From {
 			continue
 		}
 		kind, prefix := pb.TrackerEvent_ASSIGNED, "assign:"

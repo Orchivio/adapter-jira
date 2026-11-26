@@ -44,9 +44,9 @@ The orchestrator passes `poll_interval_seconds` (slower polling while webhooks a
 Create a webhook secret for the connection in the orchestrator (`POST …/connections/{id}/webhook` returns URL and secret), then register a Jira webhook for the events *Issue updated* and *Comment created* pointing at that URL:
 
 - **Data Center** (System → WebHooks): enter the secret, Jira signs with `X-Hub-Signature: sha256=…`.
-- **Cloud** (admin webhook, no secret field): append `?token=<secret>` to the URL.
+- **Cloud** (admin webhook): enter the secret in the optional *Secret* field, Jira signs with `X-Hub-Signature` as on Data Center. Recommended over the fallback of appending `?token=<secret>` to the URL, which puts the secret into URLs and possibly access logs.
 
-A present `X-Hub-Signature` is always checked; only without it is the query token compared. Both in constant time; a mismatch is `UNAUTHENTICATED`. Webhook events are built like polled ones (same `external_id`, bot filter, `mentions_bot`), so the orchestrator dedups them. Cloud payloads from another site and, with a custom `jql`, issues outside it (one `search` with the connection's token) yield no events. Polling continues as the fallback.
+A present `X-Hub-Signature` is always checked; only without it is the query token compared. Both in constant time; a mismatch is `UNAUTHENTICATED`. Webhook events are built like polled ones (same `external_id`, bot filter, `mentions_bot`), so the orchestrator dedups them. Cloud payloads from another site (compared with the connection's `https://<name>.atlassian.net` host, so a Cloud custom domain in issue links fails this check and yields no events) and, with a custom `jql`, issues outside it (one `search` with the connection's token) yield no events. Polling continues as the fallback.
 
 Actors carry `id` (DC user key or Cloud accountId), `username` (DC username or Cloud accountId), `name` and, when Jira returns it, `email`.
 

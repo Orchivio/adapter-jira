@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -43,11 +44,12 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest
 	if json.Unmarshal(req.GetBody(), &msg) != nil {
 		return nil, status.Error(codes.InvalidArgument, "webhook body is not JSON")
 	}
-	externalID, err := c.externalID(ctx)
-	if err != nil {
-		return nil, err
+	resp := &pb.TrackerWebhookResponse{}
+	if c.cloud {
+		// The orchestrator ignores it for per-connection hooks; the DC serverId
+		// would cost a call per delivery, so DC leaves it empty.
+		resp.ExternalId = c.base.Host
 	}
-	resp := &pb.TrackerWebhookResponse{ExternalId: externalID}
 	key, err := ticketKey(msg.Issue.Key)
 	if err != nil || !c.ownSite(msg.Issue.Self) {
 		return resp, nil
@@ -118,7 +120,9 @@ func (c conn) matchesJQL(ctx context.Context, key string) (bool, error) {
 	var page struct{ Issues []issue }
 	err := c.request(ctx, http.MethodGet, path, query, nil, &page)
 	if errors.Is(err, apiError(http.StatusBadRequest)) || errors.Is(err, apiError(http.StatusNotFound)) {
-		return false, nil // Jira rejects a JQL naming a deleted issue
+		// Jira rejects a JQL naming a deleted issue; a broken JQL looks the same.
+		slog.Warn("Jira webhook JQL check rejected, no event", "site", c.base.Host, "error", err)
+		return false, nil
 	}
 	if err != nil {
 		return false, grpcError(err)

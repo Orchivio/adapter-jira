@@ -162,9 +162,16 @@ func (s *Server) CompleteConnect(ctx context.Context, req *pb.CompleteConnectReq
 	if err := c.checkJQL(ctx, s.now()); err != nil {
 		return nil, err
 	}
-	externalID, err := c.externalID(ctx)
-	if err != nil {
-		return nil, err
+	var info struct{ ServerID string }
+	if err := c.request(ctx, http.MethodGet, "/serverInfo", nil, nil, &info); err != nil {
+		return nil, grpcError(err)
+	}
+	externalID := c.base.Host
+	if !s.cloud {
+		if info.ServerID == "" {
+			return nil, status.Error(codes.Unavailable, "Jira did not return a server id")
+		}
+		externalID = info.ServerID
 	}
 	data, _ := json.Marshal(c.cred) // strings only: cannot fail
 	// Static tokens: no refresh_after.
@@ -173,21 +180,6 @@ func (s *Server) CompleteConnect(ctx context.Context, req *pb.CompleteConnectReq
 		Label:      c.base.Host + " (" + me.DisplayName + ")",
 		ExternalId: externalID,
 	}, nil
-}
-
-// externalID is the connection's identity: the Data Center serverId or the Cloud site host.
-func (c conn) externalID(ctx context.Context) (string, error) {
-	if c.cloud {
-		return c.base.Host, nil
-	}
-	var info struct{ ServerID string }
-	if err := c.request(ctx, http.MethodGet, "/serverInfo", nil, nil, &info); err != nil {
-		return "", grpcError(err)
-	}
-	if info.ServerID == "" {
-		return "", status.Error(codes.Unavailable, "Jira did not return a server id")
-	}
-	return info.ServerID, nil
 }
 
 // RefreshCredential returns the static token unchanged; a revoked token shows
