@@ -24,6 +24,8 @@ const (
 	overlap = 2 * time.Minute
 	// cursorTTL drops the read state of a project key no stream polled for this
 	// long; a stream that reconnects sooner resumes where the old one stopped.
+	// After a longer gap the cursor starts at now: events from the gap are not
+	// replayed.
 	cursorTTL = time.Hour
 )
 
@@ -157,21 +159,21 @@ func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time,
 	slices.SortStableFunc(events, func(a, b datedEvent) int { return a.at.Compare(b.at) })
 	for _, item := range events {
 		cur, id := curs[item.event.GetProjectKey()], item.event.GetExternalId()
-		s.mu.Lock() // claim before sending, so a parallel stream of the same key cannot send it too
+		s.mu.Lock()
 		_, seen := cur.seen[id]
-		if !seen {
-			cur.seen[id] = item.at
-		}
 		s.mu.Unlock()
 		if seen {
 			continue
 		}
+		// Marked only once delivered: a parallel stream of the same key may send
+		// it too, which the orchestrator's inbound dedup absorbs; marking first
+		// could lose it when this send fails after the other stream skipped it.
 		if err := send(item.event); err != nil {
-			s.mu.Lock()
-			delete(cur.seen, id) // not delivered: the next poll sends it again
-			s.mu.Unlock()
 			return err
 		}
+		s.mu.Lock()
+		cur.seen[id] = item.at
+		s.mu.Unlock()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
