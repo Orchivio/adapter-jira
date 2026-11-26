@@ -28,7 +28,7 @@ func TestCapabilitiesListFormFields(t *testing.T) {
 	}
 	names := func(s *Server) []string {
 		caps, _ := s.GetCapabilities(t.Context(), &pb.GetCapabilitiesRequest{})
-		if caps.GetAdapterName() != "jira" || !caps.GetSupportsStatusUpdate() {
+		if caps.GetAdapterName() != "jira" || !caps.GetSupportsStatusUpdate() || !caps.GetSupportsWebhooks() {
 			t.Fatalf("caps = %v", caps)
 		}
 		var out []string

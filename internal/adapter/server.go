@@ -114,7 +114,7 @@ func (s *Server) GetCapabilities(context.Context, *pb.GetCapabilitiesRequest) (*
 	if s.cloud {
 		fields = cloudFields
 	}
-	return &pb.Capabilities{AdapterName: "jira", ContractVersion: "plugin.v1", SupportsStatusUpdate: true, ConnectFields: fields}, nil
+	return &pb.Capabilities{AdapterName: "jira", ContractVersion: "plugin.v1", SupportsStatusUpdate: true, SupportsWebhooks: true, ConnectFields: fields}, nil
 }
 
 func (s *Server) GetTicket(ctx context.Context, req *pb.GetTicketRequest) (*pb.Ticket, error) {

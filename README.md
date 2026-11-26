@@ -32,9 +32,21 @@ Connecting calls `GET /rest/api/2/myself` (a rejected token fails with `token re
 Each `StreamEvents` call polls its project keys with `project in (<keys>) [AND (<jql>)] AND updated >= <cursor> ORDER BY updated ASC`. The cursor is epoch milliseconds; every poll rereads a two-minute overlap for Jira's minute-resolution dates and delayed indexing, and events are deduplicated by `external_id`. Read state is kept in memory per connection and project key and starts at the first subscription (no replay).
 
 - `ASSIGNED`: a changelog entry assigns the issue to the technical user.
+- `UNASSIGNED`: a changelog entry takes the issue away from the technical user (`unassign:<changelog id>`).
 - `COMMENTED`: every comment not written by the technical user, so answers to agent questions and follow-ups arrive without a mention. `mentions_bot` is set when it mentions the technical user (`[~username]` on Data Center, `[~accountid:…]` on Cloud).
 - The technical user's own comments and changes never produce events.
 - An issue that fails to load (other than HTTP 401) is logged and skipped for that poll; its events in that window are lost.
+
+The orchestrator passes `poll_interval_seconds` (slower polling while webhooks arrive); 0 keeps `JIRA_POLL_INTERVAL`.
+
+## Webhooks (optional)
+
+Create a webhook secret for the connection in the orchestrator (`POST …/connections/{id}/webhook` returns URL and secret), then register a Jira webhook for the events *Issue updated* and *Comment created* pointing at that URL:
+
+- **Data Center** (System → WebHooks): enter the secret, Jira signs with `X-Hub-Signature: sha256=…`.
+- **Cloud** (admin webhook, no secret field): append `?token=<secret>` to the URL.
+
+A present `X-Hub-Signature` is always checked; only without it is the query token compared. Both in constant time; a mismatch is `UNAUTHENTICATED`. Webhook events are built like polled ones (same `external_id`, bot filter, `mentions_bot`), so the orchestrator dedups them. Cloud payloads from another site and, with a custom `jql`, issues outside it (one `search` with the connection's token) yield no events. Polling continues as the fallback.
 
 Actors carry `id` (DC user key or Cloud accountId), `username` (DC username or Cloud accountId), `name` and, when Jira returns it, `email`.
 
