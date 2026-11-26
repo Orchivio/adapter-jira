@@ -26,7 +26,7 @@ type credential struct {
 	Email       string    `json:"email,omitempty"`
 	Token       string    `json:"token,omitempty"`
 	JQL         string    `json:"jql,omitempty"`
-	Auth        string    `json:"auth,omitempty"` // "" (token) or "oauth"
+	Auth        string    `json:"auth,omitempty"` // "" or "token" (token), or "oauth"
 	Access      string    `json:"access,omitempty"`
 	Refresh     string    `json:"refresh,omitempty"`
 	Expiry      time.Time `json:"expiry,omitzero"`
@@ -126,7 +126,8 @@ func (s *Server) connection(pc *pb.Credential) (conn, error) {
 		return conn{}, status.Error(codes.InvalidArgument, "credential malformed")
 	}
 	oauth := cred.Auth == authOAuth
-	if (oauth && cred.Access == "") || (!oauth && (cred.Auth != "" || cred.Token == "")) {
+	token := cred.Auth == "" || cred.Auth == authToken
+	if (oauth && cred.Access == "") || (!oauth && (!token || cred.Token == "")) {
 		return conn{}, status.Error(codes.InvalidArgument, "credential malformed")
 	}
 	c := conn{http: s.http, markup: s.markup, base: s.base, cloud: s.cloud, cred: cred}

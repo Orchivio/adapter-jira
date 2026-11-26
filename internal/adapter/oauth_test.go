@@ -312,3 +312,26 @@ func TestJiraOAuthMissingExpiresInDefaultsToAnHour(t *testing.T) {
 		t.Fatalf("RefreshCredential = %v, %v", got, err)
 	}
 }
+
+func TestJiraExplicitTokenAuthEqualsMissing(t *testing.T) {
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+fakeToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		fmt.Fprint(w, `{"key":"ABC-1","fields":{"summary":"Form"}}`)
+	}))
+	t.Cleanup(fake.Close)
+	s := newDataCenter(t, fake.URL)
+	cred := credentialOf(t, credential{Auth: "token", Token: fakeToken, BotID: "JIRAUSER1", BotName: "orchivio-bot"})
+
+	ticket, err := s.GetTicket(t.Context(), &pb.GetTicketRequest{TicketRef: "ABC-1", Credential: cred})
+
+	if err != nil || ticket.GetTitle() != "Form" {
+		t.Fatalf("GetTicket = %v, %v", ticket, err)
+	}
+	other := credentialOf(t, credential{Auth: "basic", Token: fakeToken, BotID: "JIRAUSER1", BotName: "orchivio-bot"})
+	if _, err := s.GetTicket(t.Context(), &pb.GetTicketRequest{TicketRef: "ABC-1", Credential: other}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("unknown auth = %v; want InvalidArgument", err)
+	}
+}

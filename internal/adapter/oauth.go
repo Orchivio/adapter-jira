@@ -18,6 +18,7 @@ import (
 
 const (
 	authOAuth        = "oauth"
+	authToken        = "token" // same as a missing auth, per spec
 	atlassianAuthURL = "https://auth.atlassian.com"
 	atlassianAPIURL  = "https://api.atlassian.com"
 	cloudScopes      = "read:jira-work write:jira-work read:jira-user offline_access"
