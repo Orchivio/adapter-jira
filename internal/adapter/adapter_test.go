@@ -569,3 +569,16 @@ func TestPollPrunesCursorsOfEndedStreams(t *testing.T) {
 		t.Fatalf("cursors = %v; want only XYZ after ABC went unpolled for longer than %v", s.cursors, cursorTTL)
 	}
 }
+
+func TestTransportErrorHidesQuery(t *testing.T) {
+	fake := httptest.NewServer(http.NotFoundHandler())
+	fake.Close() // connection refused
+	s := newDataCenter(t, fake.URL)
+
+	err := request(t.Context(), s.http, s.base, "/search", http.MethodGet, url.Values{"jql": {"assignee = secretperson"}},
+		func(*http.Request) {}, nil, nil)
+
+	if err == nil || strings.Contains(err.Error(), "secretperson") {
+		t.Fatalf("err = %v; want a transport error without the query", err)
+	}
+}
