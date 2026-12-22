@@ -13,8 +13,8 @@ import (
 var errInvalidJWT = errors.New("invalid JWT")
 
 // verifyJWT checks the Bearer JWT Jira Cloud sends with an OAuth app's
-// dynamic webhook: HS256 under the app's client secret and, if set, an exp
-// after now. Any other alg (none, RS256, HS512) is refused. Errors never
+// dynamic webhook: HS256 under the app's client secret and an exp after
+// now (required). Any other alg (none, RS256, HS512) is refused. Errors never
 // carry the token or the secret.
 func verifyJWT(token, secret string, now time.Time) error {
 	parts := strings.Split(token, ".")
@@ -34,8 +34,8 @@ func verifyJWT(token, secret string, now time.Time) error {
 	if !hmac.Equal(sig, mac.Sum(nil)) || decodeSegment(parts[1], &claims) != nil {
 		return errInvalidJWT
 	}
-	if claims.Exp != nil && float64(now.Unix()) >= *claims.Exp {
-		return errors.New("JWT expired")
+	if claims.Exp == nil || float64(now.Unix()) >= *claims.Exp { // no exp: replayable forever
+		return errors.New("JWT expired or without exp")
 	}
 	return nil
 }

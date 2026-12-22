@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 
 	pb "github.com/orchivio/orchestrator/contract/gen/orchivio/plugin/v1"
@@ -92,6 +93,11 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest
 	if err != nil || !c.ownSite(msg.Issue.Self) {
 		return resp, nil
 	}
+	if req.GetSecret() == "" { // app-wide: the JWT does not cover the body
+		if found, err := c.reread(ctx, key, &msg); err != nil || !found {
+			return resp, err
+		}
+	}
 	var event *pb.TrackerEvent
 	switch msg.Event {
 	case "jira:issue_updated":
@@ -108,6 +114,46 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest
 	}
 	resp.Events = []*pb.TrackerEvent{event}
 	return resp, nil
+}
+
+var numericID = regexp.MustCompile(`^[0-9]+$`)
+
+// reread replaces the payload's changelog entry or comment with what Jira
+// returns for its id, read the way polling reads it. An app-wide delivery's
+// JWT authenticates the sender, not the body, so only the issue key and the
+// ids may come from the payload. An id Jira does not know gives found false.
+func (c conn) reread(ctx context.Context, key string, msg *jiraWebhook) (bool, error) {
+	switch msg.Event {
+	case "jira:issue_updated":
+		id := msg.Changelog.ID
+		msg.Changelog, msg.User = change{}, user{}
+		if id == "" {
+			return false, nil
+		}
+		err := readPages(ctx, c, "/issue/"+key+"/changelog", "values", func(ch change) {
+			if ch.ID == id {
+				msg.Changelog, msg.User = ch, ch.Author
+			}
+		})
+		return msg.Changelog.ID != "", rereadError(err)
+	case "comment_created":
+		id := msg.Comment.ID
+		msg.Comment.comment = comment{}
+		if !numericID.MatchString(id) {
+			return false, nil
+		}
+		err := c.request(ctx, http.MethodGet, "/issue/"+key+"/comment/"+id, nil, nil, &msg.Comment.comment)
+		return err == nil && msg.Comment.ID == id, rereadError(err)
+	}
+	return false, nil
+}
+
+// rereadError drops a deleted issue or comment (no event, no error).
+func rereadError(err error) error {
+	if err == nil || errors.Is(err, apiError(http.StatusNotFound)) {
+		return nil
+	}
+	return grpcError(err)
 }
 
 // validDelivery picks the way: a connection secret means per connection,

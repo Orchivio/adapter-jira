@@ -36,15 +36,13 @@ func TestVerifyJWT(t *testing.T) {
 	if err := verifyJWT(valid, clientSecret, jwtNow); err != nil {
 		t.Fatalf("valid HS256 = %v", err)
 	}
-	if err := verifyJWT(makeJWT(t, "HS256", clientSecret, map[string]any{"iss": "jira"}), clientSecret, jwtNow); err != nil {
-		t.Fatalf("valid without exp = %v", err)
-	}
 	for name, token := range map[string]string{
 		"alg none, unsigned":   unsignedNone,
 		"alg none, signed":     makeJWT(t, "none", clientSecret, map[string]any{"exp": future}),
 		"alg HS512":            makeJWT(t, "HS512", clientSecret, map[string]any{"exp": future}),
 		"wrong secret":         makeJWT(t, "HS256", "other-secret", map[string]any{"exp": future}),
 		"exp past":             makeJWT(t, "HS256", clientSecret, map[string]any{"exp": past}),
+		"no exp":               makeJWT(t, "HS256", clientSecret, map[string]any{"iss": "jira"}),
 		"exp now":              makeJWT(t, "HS256", clientSecret, map[string]any{"exp": jwtNow.Unix()}),
 		"exp not a number":     makeJWT(t, "HS256", clientSecret, map[string]any{"exp": "soon"}),
 		"malformed, two parts": strings.Join(strings.Split(valid, ".")[:2], "."),

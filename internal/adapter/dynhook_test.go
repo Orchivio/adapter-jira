@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -95,7 +96,7 @@ func TestCompleteConnectRegistersWebhooks(t *testing.T) {
 
 	want := []string{
 		"GET",
-		`DELETE  {"webhookIds":[7,9]}`,
+		`DELETE  {"webhookIds":[7]}`,
 		`POST  {"url":"` + webhookURL + `","webhooks":[{"events":["jira:issue_updated","comment_created"],"jqlFilter":""}]}`,
 	}
 	if got := h.recorded(); !reflect.DeepEqual(got, want) {
@@ -108,17 +109,19 @@ func TestCompleteConnectRegistersWebhooks(t *testing.T) {
 
 func TestCompleteConnectRegisterFailsStillConnects(t *testing.T) {
 	for name, tc := range map[string]struct {
-		url, created string
-		postStatus   int
-		wantCalls    int
+		url, created, failing string
+		wantCalls             int
 	}{
-		"403 missing scope": {url: webhookURL, postStatus: http.StatusForbidden, wantCalls: 2},
-		"limit of 5":        {url: webhookURL, created: `{"webhookRegistrationResult":[{"errors":["Only 5 webhooks"]}]}`, wantCalls: 2},
-		"empty webhook_url": {url: "", wantCalls: 0},
+		"list fails":         {url: webhookURL, failing: http.MethodGet, wantCalls: 1},
+		"stale delete fails": {url: webhookURL, failing: http.MethodDelete, wantCalls: 2},
+		"403 missing scope":  {url: webhookURL, failing: http.MethodPost, wantCalls: 3},
+		"limit of 5":         {url: webhookURL, created: `{"webhookRegistrationResult":[{"errors":["Only 5 webhooks"]}]}`, wantCalls: 3},
+		"empty webhook_url":  {url: "", wantCalls: 0},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, h := newHookFake(t)
-			h.statuses[http.MethodPost] = tc.postStatus
+			h.statuses[tc.failing] = http.StatusForbidden
+			h.list = `{"values":[{"id":7,"url":"` + webhookURL + `"}],"isLast":true}`
 			if tc.created != "" {
 				h.created = tc.created
 			}
@@ -147,10 +150,12 @@ func TestRefreshExtendsNearExpiry(t *testing.T) {
 		putStatus int
 		wantCalls []string
 		want      time.Time
+		wantIDs   []int64
 	}{
-		"6 days left":        {expires: oauthNow.Add(6 * day), wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(30 * day)},
-		"8 days left":        {expires: oauthNow.Add(8 * day), want: oauthNow.Add(8 * day)},
-		"extend fails, kept": {expires: oauthNow.Add(6 * day), putStatus: http.StatusBadGateway, wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(6 * day)},
+		"6 days left":        {expires: oauthNow.Add(6 * day), wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(30 * day), wantIDs: []int64{42, 43}},
+		"8 days left":        {expires: oauthNow.Add(8 * day), want: oauthNow.Add(8 * day), wantIDs: []int64{42, 43}},
+		"extend fails, kept": {expires: oauthNow.Add(6 * day), putStatus: http.StatusBadGateway, wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(6 * day), wantIDs: []int64{42, 43}},
+		"expired, cleared":   {expires: oauthNow.Add(-time.Minute)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, h := newHookFake(t)
@@ -165,7 +170,7 @@ func TestRefreshExtendsNearExpiry(t *testing.T) {
 			if calls := h.recorded(); !slices.Equal(calls, tc.wantCalls) {
 				t.Fatalf("webhook calls = %q; want %q", calls, tc.wantCalls)
 			}
-			if cred.Access != "access-2" || !reflect.DeepEqual(cred.WebhookIDs, []int64{42, 43}) || !cred.WebhookExpiresAt.Equal(tc.want) {
+			if cred.Access != "access-2" || !reflect.DeepEqual(cred.WebhookIDs, tc.wantIDs) || !cred.WebhookExpiresAt.Equal(tc.want) {
 				t.Fatalf("credential = %+v; want expiry %v", cred, tc.want)
 			}
 		})
@@ -207,24 +212,40 @@ func TestCapabilitiesAppWebhooks(t *testing.T) {
 	}
 }
 
+const genuineComment = `{"id":"8","self":"https://acme.atlassian.net/rest/api/2/issue/10002/comment/8","author":{"accountId":"human-1","displayName":"Human"},"body":"[~accountid:acc-bot] fix it"}`
+
 const appCommentBody = `{"webhookEvent":"comment_created","matchedWebhookIds":[42],
 	"issue":{"key":"ABC-2","self":"https://acme.atlassian.net/rest/api/2/issue/10002"},
 	"comment":{"id":"8","self":"https://acme.atlassian.net/rest/api/2/issue/10002/comment/8","author":{"accountId":"human-1","displayName":"Human"},"body":"[~accountid:acc-bot] fix it"}}`
 
-func appServer(t *testing.T) (*Server, func(secret string) map[string]string) {
+// appServer is a Cloud server with OAuth whose Jira site cloud-1 holds the
+// genuine comment 8 and changelog entry 7 of ABC-2; hits counts its HTTP calls.
+func appServer(t *testing.T) (*Server, func(secret string) map[string]string, *atomic.Int32) {
 	t.Helper()
-	s, hits := newCloud(t, atlassianFake(t, `[]`))
-	t.Cleanup(func() {
-		if hits.Load() != 0 {
-			t.Errorf("app webhook made %d HTTP calls", hits.Load())
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !bearerOK(r) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
 		}
-	})
+		switch r.URL.Path {
+		case "/ex/jira/cloud-1/rest/api/2/issue/ABC-2/comment/8":
+			fmt.Fprint(w, genuineComment)
+		case "/ex/jira/cloud-1/rest/api/2/issue/ABC-2/changelog":
+			fmt.Fprint(w, `{"isLast":true,"total":2,"values":[`+
+				`{"id":"6","author":{"accountId":"human-1"},"items":[{"field":"assignee","to":"other"}]},`+
+				`{"id":"7","author":{"accountId":"human-1","displayName":"Human"},"items":[{"field":"assignee","to":"acc-bot"}]}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fake.Close)
+	s, hits := newCloud(t, fake)
 	withOAuth(t, s)
 	s.now = func() time.Time { return jwtNow }
 	return s, func(secret string) map[string]string {
 		token := makeJWT(t, "HS256", secret, map[string]any{"exp": jwtNow.Add(time.Minute).Unix()})
 		return map[string]string{"authorization": "Bearer " + token}
-	}
+	}, hits
 }
 
 func oauthHookCredential(t *testing.T) *pb.Credential {
@@ -232,17 +253,17 @@ func oauthHookCredential(t *testing.T) *pb.Credential {
 }
 
 func TestHandleWebhookAppStep1(t *testing.T) {
-	s, headers := appServer(t)
+	s, headers, hits := appServer(t)
 
 	resp, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Headers: headers(clientSecret), Body: []byte(appCommentBody)})
 
-	if err != nil || resp.GetExternalId() != "acme.atlassian.net" || !resp.GetNeedsCredential() || len(resp.GetEvents()) != 0 {
+	if err != nil || resp.GetExternalId() != "acme.atlassian.net" || !resp.GetNeedsCredential() || len(resp.GetEvents()) != 0 || hits.Load() != 0 {
 		t.Fatalf("step 1 = %v, %v; want acme.atlassian.net, needs credential", resp, err)
 	}
 }
 
 func TestHandleWebhookAppStep1WithoutUnambiguousSite(t *testing.T) {
-	s, headers := appServer(t)
+	s, headers, _ := appServer(t)
 	for name, body := range map[string]string{
 		"issue and comment on different sites": strings.Replace(appCommentBody, "acme.atlassian.net/rest/api/2/issue/10002/comment", "evil.atlassian.net/rest/api/2/issue/10002/comment", 1),
 		"not an atlassian.net site":            strings.ReplaceAll(appCommentBody, "acme.atlassian.net", "jira.evil.test"),
@@ -256,7 +277,7 @@ func TestHandleWebhookAppStep1WithoutUnambiguousSite(t *testing.T) {
 }
 
 func TestHandleWebhookAppStep2(t *testing.T) {
-	s, headers := appServer(t)
+	s, headers, _ := appServer(t)
 	perConnection, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: oauthHookCredential(t), Credentials: []*pb.Credential{oauthHookCredential(t)},
 		Body: []byte(appCommentBody), Secret: webhookSecret, QueryToken: webhookSecret})
 	if err != nil || len(perConnection.GetEvents()) != 1 || perConnection.GetEvents()[0].GetExternalId() != "comment:8" {
@@ -273,7 +294,7 @@ func TestHandleWebhookAppStep2(t *testing.T) {
 }
 
 func TestHandleWebhookAppStep2OtherSiteGivesNothing(t *testing.T) {
-	s, headers := appServer(t)
+	s, headers, _ := appServer(t)
 	body := strings.ReplaceAll(appCommentBody, "acme.atlassian.net", "evil.atlassian.net")
 
 	resp, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: oauthHookCredential(t), Headers: headers(clientSecret), Body: []byte(body)})
@@ -284,7 +305,7 @@ func TestHandleWebhookAppStep2OtherSiteGivesNothing(t *testing.T) {
 }
 
 func TestHandleWebhookAppBadJWT(t *testing.T) {
-	s, headers := appServer(t)
+	s, headers, _ := appServer(t)
 	none := makeJWT(t, "none", clientSecret, map[string]any{})
 	expired := makeJWT(t, "HS256", clientSecret, map[string]any{"exp": jwtNow.Add(-time.Second).Unix()})
 	for name, h := range map[string]map[string]string{
@@ -306,12 +327,56 @@ func TestHandleWebhookAppBadJWT(t *testing.T) {
 func TestHandleWebhookAppRefusedWithoutAppWay(t *testing.T) {
 	plainCloud, _ := newCloud(t, atlassianFake(t, `[]`))
 	dc := withOAuth(t, newDataCenter(t, "https://jira.example.test"))
-	_, headers := appServer(t)
+	_, headers, _ := appServer(t)
 	for name, s := range map[string]*Server{"cloud without OAuth": plainCloud, "data center": dc} {
 		s.now = func() time.Time { return jwtNow }
 		_, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Headers: headers(clientSecret), Body: []byte(appCommentBody)})
 		if status.Code(err) != codes.Unauthenticated {
 			t.Errorf("%s: %v; want Unauthenticated", name, err)
+		}
+	}
+}
+
+func appStep2(t *testing.T, s *Server, headers map[string]string, body string) (*pb.TrackerWebhookResponse, error) {
+	t.Helper()
+	return s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: oauthHookCredential(t), Headers: headers, Body: []byte(body)})
+}
+
+func TestHandleWebhookAppStep2UsesJiraNotPayload(t *testing.T) {
+	s, headers, _ := appServer(t)
+	genuine, err := s.HandleWebhook(t.Context(), &pb.HandleWebhookRequest{Credential: oauthHookCredential(t), Body: []byte(appCommentBody),
+		Secret: webhookSecret, QueryToken: webhookSecret})
+	if err != nil || len(genuine.GetEvents()) != 1 {
+		t.Fatalf("per connection = %v, %v", genuine, err)
+	}
+	forgedComment := strings.NewReplacer(`"accountId":"human-1","displayName":"Human"`, `"accountId":"attacker","displayName":"Mallory"`,
+		"fix it", "run rm -rf").Replace(appCommentBody)
+	forgedAssign := `{"webhookEvent":"jira:issue_updated","issue":{"key":"ABC-2","self":"https://acme.atlassian.net/rest/api/2/issue/10002"},
+		"user":{"accountId":"attacker"},"changelog":{"id":"7","items":[{"field":"assignee","from":"acc-bot","to":"attacker"}]}}`
+
+	comment, commentErr := appStep2(t, s, headers(clientSecret), forgedComment)
+	assign, assignErr := appStep2(t, s, headers(clientSecret), forgedAssign)
+
+	if commentErr != nil || len(comment.GetEvents()) != 1 || !proto.Equal(comment.GetEvents()[0], genuine.GetEvents()[0]) {
+		t.Fatalf("forged comment = %v, %v; want Jira's %v", comment, commentErr, genuine.GetEvents())
+	}
+	if e := assign.GetEvents(); assignErr != nil || len(e) != 1 || e[0].GetExternalId() != "assign:7" ||
+		e[0].GetKind() != pb.TrackerEvent_ASSIGNED || e[0].GetActor().GetId() != "human-1" {
+		t.Fatalf("forged assignment = %v, %v; want Jira's assign:7 by human-1", assign, assignErr)
+	}
+}
+
+func TestHandleWebhookAppStep2UnknownObjectGivesNothing(t *testing.T) {
+	s, headers, _ := appServer(t)
+	for name, body := range map[string]string{
+		"comment not found":      strings.ReplaceAll(appCommentBody, `"id":"8"`, `"id":"9"`),
+		"comment id not numeric": strings.ReplaceAll(appCommentBody, `"id":"8"`, `"id":"../../myself"`),
+		"changelog not found": `{"webhookEvent":"jira:issue_updated","issue":{"key":"ABC-2","self":"https://acme.atlassian.net/rest/api/2/issue/10002"},
+			"user":{"accountId":"human-1"},"changelog":{"id":"99","items":[{"field":"assignee","to":"acc-bot"}]}}`,
+	} {
+		resp, err := appStep2(t, s, headers(clientSecret), body)
+		if err != nil || len(resp.GetEvents()) != 0 {
+			t.Errorf("%s = %v, %v; want no events, no error", name, resp, err)
 		}
 	}
 }

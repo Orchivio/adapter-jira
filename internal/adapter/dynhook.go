@@ -27,8 +27,7 @@ type webhookIDs struct {
 // registerWebhooks registers one dynamic webhook for both events at url in
 // the connection's site. It first deletes the app's webhooks with the same
 // url, so reconnecting does not run into Jira's limit of 5 per app, user and
-// site. Listed webhooks without a url count as the same: the list is scoped
-// to this app, whose webhooks all go to Orchivio. The expiry is taken from
+// site (one connection per site, so these are only its own). The expiry is taken from
 // the local clock; Jira's own is at most a request's duration later.
 // ponytail: one list page; Jira allows only 5 such webhooks anyway.
 func (s *Server) registerWebhooks(ctx context.Context, c conn, url string) ([]int64, time.Time, error) {
@@ -43,7 +42,7 @@ func (s *Server) registerWebhooks(ctx context.Context, c conn, url string) ([]in
 	}
 	var stale []int64
 	for _, hook := range page.Values {
-		if hook.URL == "" || hook.URL == url {
+		if hook.URL == url {
 			stale = append(stale, hook.ID)
 		}
 	}
@@ -114,6 +113,10 @@ func (s *Server) connectWebhooks(ctx context.Context, c *conn, url string) {
 // days; a failure keeps the old expiry, so the next refresh tries again.
 func (s *Server) renewWebhooks(ctx context.Context, c *conn) {
 	if len(c.cred.WebhookIDs) == 0 || c.cred.WebhookExpiresAt.Sub(s.now()) >= webhookExtendMargin {
+		return
+	}
+	if !c.cred.WebhookExpiresAt.After(s.now()) { // Jira deleted them already
+		c.cred.WebhookIDs, c.cred.WebhookExpiresAt = nil, time.Time{}
 		return
 	}
 	expires, err := s.extendWebhooks(ctx, *c, c.cred.WebhookIDs)
