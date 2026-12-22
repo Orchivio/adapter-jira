@@ -46,6 +46,8 @@ type Server struct {
 	ctx                    context.Context
 	cancel                 context.CancelFunc
 
+	noPublicURL sync.Once // logs once that no webhooks are registered
+
 	mu      sync.Mutex
 	cursors map[cursorKey]*pollCursor // read state per connection and project key
 }
@@ -120,8 +122,8 @@ func (s *Server) GetCapabilities(context.Context, *pb.GetCapabilitiesRequest) (*
 	if s.cloud {
 		fields = cloudFields
 	}
-	return &pb.Capabilities{AdapterName: "jira", ContractVersion: "plugin.v1", SupportsStatusUpdate: true, SupportsWebhooks: true,
-		SupportsOauthConnect: s.oauthEnabled(), ConnectFields: fields}, nil
+	return &pb.Capabilities{AdapterName: "jira", ContractVersion: "plugin.v1", SupportsStatusUpdate: true, SupportsConnectionWebhooks: true,
+		SupportsAppWebhooks: s.cloud && s.oauthEnabled(), SupportsOauthConnect: s.oauthEnabled(), ConnectFields: fields}, nil
 }
 
 func (s *Server) GetTicket(ctx context.Context, req *pb.GetTicketRequest) (*pb.Ticket, error) {

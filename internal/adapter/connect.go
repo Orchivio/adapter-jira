@@ -34,6 +34,10 @@ type credential struct {
 	RedirectURI string    `json:"redirectUri,omitempty"` // Data Center sends it on refresh
 	BotID       string    `json:"botId"`
 	BotName     string    `json:"botName"`
+	// WebhookIDs are the dynamic webhooks a Cloud OAuth connect registered;
+	// Jira deletes them at WebhookExpiresAt unless extended.
+	WebhookIDs       []int64   `json:"webhookIds,omitempty"`
+	WebhookExpiresAt time.Time `json:"webhookExpiresAt,omitzero"`
 }
 
 // cloudSite is the only Jira Cloud site shape a tenant may connect to; it
@@ -72,11 +76,16 @@ type conn struct {
 }
 
 func (c conn) request(ctx context.Context, method, path string, query url.Values, in, out any) error {
+	return c.call(ctx, method, "/rest/api/2"+path, query, in, out)
+}
+
+// call is request with the full REST path, for the few v3-only endpoints.
+func (c conn) call(ctx context.Context, method, path string, query url.Values, in, out any) error {
 	base := c.base
 	if c.api != nil {
 		base = c.api
 	}
-	return request(ctx, c.http, base, "/rest/api/2"+path, method, query, func(r *http.Request) {
+	return request(ctx, c.http, base, path, method, query, func(r *http.Request) {
 		switch {
 		case c.cred.Auth == authOAuth:
 			r.Header.Set("Authorization", "Bearer "+c.cred.Access)

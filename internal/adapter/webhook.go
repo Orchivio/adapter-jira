@@ -25,22 +25,60 @@ type jiraWebhook struct {
 	}
 	User      user
 	Changelog change
-	Comment   comment
+	Comment   struct {
+		comment
+		Self string
+	}
 }
 
-// HandleWebhook verifies a Jira webhook with the connection's secret and turns
-// it into the events polling emits, built by the same functions and so with
-// the same external ids; the orchestrator dedups. Payloads of another site,
-// outside the connection's JQL or polling would not report give no events.
+// site is the Cloud site host the payload's self links name, or "" when they
+// name none, another host than <name>.atlassian.net, or two different sites.
+func (msg jiraWebhook) site() string {
+	site := ""
+	for _, self := range []string{msg.Issue.Self, msg.Comment.Self} {
+		if self == "" {
+			continue
+		}
+		u, err := url.Parse(self)
+		host, ok := "", false
+		if err == nil && u.Scheme == "https" {
+			host, ok = normalizeCloudSite("https://" + u.Host)
+		}
+		if !ok || (site != "" && site != host) {
+			return ""
+		}
+		site = host
+	}
+	return strings.TrimPrefix(site, "https://")
+}
+
+// HandleWebhook verifies a Jira webhook and turns it into the events polling
+// emits, built by the same functions and so with the same external ids; the
+// orchestrator dedups. Payloads of another site, outside the connection's JQL
+// or polling would not report give no events.
+//
+// With a secret it is the per-connection way (X-Hub-Signature or URL token).
+// Without, it is a Cloud OAuth app's dynamic webhook, verified by its Bearer
+// JWT: step 1 (no credential) only names the site from the payload's self
+// links so the orchestrator can pick the connection; step 2 builds the events
+// with that connection's credential and still drops payloads of another site.
 func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest) (*pb.TrackerWebhookResponse, error) {
-	if !validWebhook(req) {
+	if !s.validDelivery(req) {
 		return nil, status.Error(codes.Unauthenticated, "invalid webhook signature")
+	}
+	var msg jiraWebhook
+	appStep1 := req.GetSecret() == "" && len(req.GetCredential().GetData()) == 0
+	if appStep1 {
+		if json.Unmarshal(req.GetBody(), &msg) != nil {
+			return nil, status.Error(codes.InvalidArgument, "webhook body is not JSON")
+		}
+		site := msg.site()
+		return &pb.TrackerWebhookResponse{ExternalId: site, NeedsCredential: site != ""}, nil
 	}
 	c, err := s.connection(req.GetCredential())
 	if err != nil {
 		return nil, err
 	}
-	var msg jiraWebhook
 	if json.Unmarshal(req.GetBody(), &msg) != nil {
 		return nil, status.Error(codes.InvalidArgument, "webhook body is not JSON")
 	}
@@ -60,7 +98,7 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest
 		msg.Changelog.Author = msg.User // webhook changelogs carry the actor beside them
 		event = c.assignment(key, msg.Changelog)
 	case "comment_created":
-		event = c.commented(key, msg.Comment)
+		event = c.commented(key, msg.Comment.comment)
 	}
 	if event == nil {
 		return resp, nil
@@ -70,6 +108,18 @@ func (s *Server) HandleWebhook(ctx context.Context, req *pb.HandleWebhookRequest
 	}
 	resp.Events = []*pb.TrackerEvent{event}
 	return resp, nil
+}
+
+// validDelivery picks the way: a connection secret means per connection,
+// none means app-wide, which only Cloud with an OAuth app offers.
+func (s *Server) validDelivery(req *pb.HandleWebhookRequest) bool {
+	if req.GetSecret() != "" {
+		return validWebhook(req)
+	}
+	header := req.GetHeaders()["authorization"]
+	scheme, token, _ := strings.Cut(header, " ")
+	return s.cloud && s.oauthEnabled() && strings.EqualFold(scheme, "Bearer") &&
+		verifyJWT(token, s.clientSecret, s.now()) == nil
 }
 
 // validWebhook checks X-Hub-Signature (HMAC-SHA256 of the body) or, without

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -68,7 +69,13 @@ func bearerOK(r *http.Request) bool {
 // hosts land here); resources is the accessible-resources body.
 func atlassianFake(t *testing.T, resources string) *httptest.Server {
 	t.Helper()
-	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	fake := httptest.NewServer(atlassianHandler(t, resources))
+	t.Cleanup(fake.Close)
+	return fake
+}
+
+func atlassianHandler(t *testing.T, resources string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		if tokenEndpoint(t, w, r, "/oauth/token", false) {
 			if r.Host != "auth.atlassian.com" {
 				t.Errorf("token host = %s", r.Host)
@@ -89,9 +96,7 @@ func atlassianFake(t *testing.T, resources string) *httptest.Server {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(fake.Close)
-	return fake
+	}
 }
 
 func completeOAuth(t *testing.T, s *Server, code string) (*pb.CompleteConnectResponse, error) {
@@ -120,7 +125,7 @@ func TestJiraCloudOAuthBeginURL(t *testing.T) {
 	u, _ := url.Parse(resp.GetUrl())
 	q := u.Query()
 	if u.Host != "auth.atlassian.com" || u.Path != "/authorize" || q.Get("audience") != "api.atlassian.com" ||
-		q.Get("client_id") != clientID || q.Get("scope") != "read:jira-work write:jira-work read:jira-user offline_access" ||
+		q.Get("client_id") != clientID || q.Get("scope") != "read:jira-work write:jira-work read:jira-user manage:jira-webhook offline_access" ||
 		q.Get("redirect_uri") != redirectURI || q.Get("state") != "st-1" || q.Get("response_type") != "code" ||
 		strings.Contains(resp.GetUrl(), clientSecret) {
 		t.Fatalf("authorize URL = %s", resp.GetUrl())
@@ -143,14 +148,14 @@ func TestJiraCloudOAuthComplete(t *testing.T) {
 	want := credential{Site: "https://acme.atlassian.net", Auth: "oauth", Access: "access-1", Refresh: "refresh-1", Expiry: expiry,
 		CloudID: "cloud-1", BotID: "acc-bot", BotName: "acc-bot"}
 	if !caps.GetSupportsOauthConnect() || resp.GetExternalId() != "acme.atlassian.net" || resp.GetLabel() != "acme.atlassian.net (Orchivio Bot)" ||
-		decodeCredential(t, resp.GetCredential()) != want || !resp.GetCredential().GetRefreshAfter().AsTime().Equal(expiry.Add(-10*time.Minute)) {
+		!reflect.DeepEqual(decodeCredential(t, resp.GetCredential()), want) || !resp.GetCredential().GetRefreshAfter().AsTime().Equal(expiry.Add(-10*time.Minute)) {
 		t.Fatalf("CompleteConnect = %v; credential %+v", resp, decodeCredential(t, resp.GetCredential()))
 	}
 	if ticketErr != nil || ticket.GetTitle() != "Via OAuth" || ticket.GetUrl() != "https://acme.atlassian.net/browse/ABC-1" {
 		t.Fatalf("GetTicket = %v, %v", ticket, ticketErr)
 	}
 	want.Access, want.Refresh = "access-2", "refresh-2"
-	if refreshErr != nil || decodeCredential(t, refreshed) != want {
+	if refreshErr != nil || !reflect.DeepEqual(decodeCredential(t, refreshed), want) {
 		t.Fatalf("RefreshCredential = %v, %v", refreshed, refreshErr)
 	}
 }

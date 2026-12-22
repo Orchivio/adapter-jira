@@ -3,6 +3,7 @@ package adapter
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -21,7 +22,7 @@ const (
 	authToken        = "token" // same as a missing auth, per spec
 	atlassianAuthURL = "https://auth.atlassian.com"
 	atlassianAPIURL  = "https://api.atlassian.com"
-	cloudScopes      = "read:jira-work write:jira-work read:jira-user offline_access"
+	cloudScopes      = "read:jira-work write:jira-work read:jira-user manage:jira-webhook offline_access"
 	dataCenterScope  = "WRITE"
 	// refreshMargin renews the access token well before it expires.
 	refreshMargin = 10 * time.Minute
@@ -116,6 +117,8 @@ func (s *Server) completeOAuth(ctx context.Context, req *pb.CompleteConnectReque
 			return nil, status.Error(codes.Unavailable, "Jira did not return a server id")
 		}
 		externalID = info.ServerID
+	} else {
+		s.connectWebhooks(ctx, &c, req.GetWebhookUrl())
 	}
 	return &pb.CompleteConnectResponse{Credential: oauthCredential(c.cred), Label: c.base.Host + " (" + me.DisplayName + ")", ExternalId: externalID}, nil
 }
@@ -180,18 +183,26 @@ func (s *Server) RefreshCredential(ctx context.Context, req *pb.RefreshCredentia
 	if err != nil {
 		return nil, err
 	}
-	next := c.cred
-	next.Access, next.Expiry = fresh.Access, fresh.Expiry
+	c.cred.Access, c.cred.Expiry = fresh.Access, fresh.Expiry
 	if fresh.Refresh != "" {
-		next.Refresh = fresh.Refresh
+		c.cred.Refresh = fresh.Refresh
 	}
-	return oauthCredential(next), nil
+	s.renewWebhooks(ctx, &c)
+	return oauthCredential(c.cred), nil
 }
 
 // Disconnect revokes nothing: neither Atlassian 3LO nor the Data Center
 // provider has a token revocation endpoint for apps. The user removes the
 // grant in their Atlassian or Jira profile; a form token belongs to the tenant.
-func (s *Server) Disconnect(context.Context, *pb.DisconnectRequest) (*pb.DisconnectResponse, error) {
+// It deletes the connection's dynamic webhooks; a failure is only logged, as
+// Jira drops them after 30 days anyway.
+func (s *Server) Disconnect(ctx context.Context, req *pb.DisconnectRequest) (*pb.DisconnectResponse, error) {
+	c, err := s.connection(req.GetCredential())
+	if err == nil && c.cred.Auth == authOAuth && len(c.cred.WebhookIDs) != 0 {
+		if err := s.deleteWebhooks(ctx, c, c.cred.WebhookIDs); err != nil {
+			slog.Warn("Jira webhook deletion failed; Jira drops them on expiry", "site", c.base.Host, "error", err)
+		}
+	}
 	return &pb.DisconnectResponse{}, nil
 }
 
