@@ -163,21 +163,25 @@ func TestRefreshExtendsNearExpiry(t *testing.T) {
 	day := 24 * time.Hour
 	for name, tc := range map[string]struct {
 		expires   time.Time
+		url       string
 		putStatus int
 		wantCalls []string
 		want      time.Time
 		wantIDs   []int64
 	}{
-		"6 days left":        {expires: oauthNow.Add(6 * day), wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(30 * day), wantIDs: []int64{42, 43}},
-		"8 days left":        {expires: oauthNow.Add(8 * day), want: oauthNow.Add(8 * day), wantIDs: []int64{42, 43}},
-		"extend fails, kept": {expires: oauthNow.Add(6 * day), putStatus: http.StatusBadGateway, wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(6 * day), wantIDs: []int64{42, 43}},
-		"expired, cleared":   {expires: oauthNow.Add(-time.Minute)},
+		"6 days left":              {expires: oauthNow.Add(6 * day), url: webhookURL, wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(30 * day), wantIDs: []int64{42, 43}},
+		"8 days left":              {expires: oauthNow.Add(8 * day), url: webhookURL, want: oauthNow.Add(8 * day), wantIDs: []int64{42, 43}},
+		"extend fails, kept":       {expires: oauthNow.Add(6 * day), url: webhookURL, putStatus: http.StatusBadGateway, wantCalls: []string{`PUT /refresh {"webhookIds":[42,43]}`}, want: oauthNow.Add(6 * day), wantIDs: []int64{42, 43}},
+		"expired, no url, cleared": {expires: oauthNow.Add(-time.Minute)},
+		"expired, re-registered": {expires: oauthNow.Add(-time.Minute), url: webhookURL,
+			wantCalls: []string{"GET", `DELETE  {"webhookIds":[42]}`, registerCall}, want: oauthNow.Add(30 * day), wantIDs: []int64{42}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, h := newHookFake(t)
 			h.statuses[http.MethodPut] = tc.putStatus
+			h.list = `{"values":[{"id":42}],"isLast":true}`
 
-			got, err := s.RefreshCredential(t.Context(), &pb.RefreshCredentialRequest{Credential: hookCredential(t, tc.expires), WebhookUrl: webhookURL})
+			got, err := s.RefreshCredential(t.Context(), &pb.RefreshCredentialRequest{Credential: hookCredential(t, tc.expires), WebhookUrl: tc.url})
 
 			if err != nil {
 				t.Fatal(err)

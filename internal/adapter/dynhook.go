@@ -112,12 +112,14 @@ func (s *Server) connectWebhooks(ctx context.Context, c *conn, url string) {
 
 // renewWebhooks extends the connection's webhooks when they expire within 7
 // days; a failure keeps the old expiry, so the next refresh tries again.
-func (s *Server) renewWebhooks(ctx context.Context, c *conn) {
+// Expired ones (Jira deleted them) are registered anew at url, if set.
+func (s *Server) renewWebhooks(ctx context.Context, c *conn, url string) {
 	if len(c.cred.WebhookIDs) == 0 || c.cred.WebhookExpiresAt.Sub(s.now()) >= webhookExtendMargin {
 		return
 	}
 	if !c.cred.WebhookExpiresAt.After(s.now()) { // Jira deleted them already
 		c.cred.WebhookIDs, c.cred.WebhookExpiresAt = nil, time.Time{}
+		s.connectWebhooks(ctx, c, url)
 		return
 	}
 	expires, err := s.extendWebhooks(ctx, *c, c.cred.WebhookIDs)

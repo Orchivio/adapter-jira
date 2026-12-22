@@ -187,7 +187,7 @@ func (s *Server) RefreshCredential(ctx context.Context, req *pb.RefreshCredentia
 	if fresh.Refresh != "" {
 		c.cred.Refresh = fresh.Refresh
 	}
-	s.renewWebhooks(ctx, &c)
+	s.renewWebhooks(ctx, &c, req.GetWebhookUrl())
 	return oauthCredential(c.cred), nil
 }
 
