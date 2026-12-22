@@ -25,10 +25,11 @@ type webhookIDs struct {
 }
 
 // registerWebhooks registers one dynamic webhook for both events at url in
-// the connection's site. It first deletes the app's webhooks with the same
-// url, so reconnecting does not run into Jira's limit of 5 per app, user and
-// site (one connection per site, so these are only its own). The expiry is taken from
-// the local clock; Jira's own is at most a request's duration later.
+// the connection's site. It first deletes the app's listed webhooks with the
+// same url or none (Jira's list usually omits it), so reconnecting does not
+// run into Jira's limit of 5 per app, user and site (the list is per app and
+// user, one connection per site, so these are only its own). The expiry is
+// taken from the local clock; Jira's own is at most a request's duration later.
 // ponytail: one list page; Jira allows only 5 such webhooks anyway.
 func (s *Server) registerWebhooks(ctx context.Context, c conn, url string) ([]int64, time.Time, error) {
 	var page struct {
@@ -42,7 +43,7 @@ func (s *Server) registerWebhooks(ctx context.Context, c conn, url string) ([]in
 	}
 	var stale []int64
 	for _, hook := range page.Values {
-		if hook.URL == url {
+		if hook.URL == url || hook.URL == "" {
 			stale = append(stale, hook.ID)
 		}
 	}

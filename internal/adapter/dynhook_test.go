@@ -96,14 +96,30 @@ func TestCompleteConnectRegistersWebhooks(t *testing.T) {
 
 	want := []string{
 		"GET",
-		`DELETE  {"webhookIds":[7]}`,
-		`POST  {"url":"` + webhookURL + `","webhooks":[{"events":["jira:issue_updated","comment_created"],"jqlFilter":""}]}`,
+		`DELETE  {"webhookIds":[7,9]}`,
+		registerCall,
 	}
 	if got := h.recorded(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("webhook calls = %q; want %q", got, want)
 	}
 	if !reflect.DeepEqual(cred.WebhookIDs, []int64{42}) || !cred.WebhookExpiresAt.Equal(oauthNow.Add(30*24*time.Hour)) {
 		t.Fatalf("credential webhooks = %v until %v", cred.WebhookIDs, cred.WebhookExpiresAt)
+	}
+}
+
+const registerCall = `POST  {"url":"` + webhookURL + `","webhooks":[{"events":["jira:issue_updated","comment_created"],"jqlFilter":""}]}`
+
+// Jira's webhook list carries no url (only id, jqlFilter, events,
+// expirationDate); the list is per app and user, so those are stale too.
+func TestCompleteConnectDeletesListedWebhooksWithoutURL(t *testing.T) {
+	s, h := newHookFake(t)
+	h.list = `{"values":[{"id":10001,"jqlFilter":"","events":["comment_created"],"expirationDate":"2027-01-01T00:00:00.000+0000"},{"id":10002,"events":["jira:issue_updated"]}],"isLast":true}`
+
+	connectWithHook(t, s, webhookURL)
+
+	want := []string{"GET", `DELETE  {"webhookIds":[10001,10002]}`, registerCall}
+	if got := h.recorded(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("webhook calls = %q; want %q", got, want)
 	}
 }
 
