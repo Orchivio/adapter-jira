@@ -89,6 +89,10 @@ func request(ctx context.Context, client *http.Client, base *url.URL, path strin
 	auth(req)
 	resp, err := client.Do(req)
 	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			urlErr.URL = strings.TrimRight(base.String(), "/") + path // the query may hold a tenant's JQL
+		}
 		return err
 	}
 	defer resp.Body.Close()

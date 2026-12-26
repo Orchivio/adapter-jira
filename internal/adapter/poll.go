@@ -19,8 +19,15 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// Overlap covers Jira's minute-resolution JQL dates and delayed indexing.
-const overlap = 2 * time.Minute
+const (
+	// overlap covers Jira's minute-resolution JQL dates and delayed indexing.
+	overlap = 2 * time.Minute
+	// cursorTTL drops the read state of a project key no stream polled for this
+	// long; a stream that reconnects sooner resumes where the old one stopped.
+	// After a longer gap the cursor starts at now: events from the gap are not
+	// replayed.
+	cursorTTL = time.Hour
+)
 
 type jiraTime struct{ time.Time }
 
@@ -43,8 +50,8 @@ func (t *jiraTime) UnmarshalJSON(raw []byte) error {
 type cursorKey struct{ site, bot, project string }
 
 type pollCursor struct {
-	started, watermark time.Time
-	seen               map[string]time.Time
+	started, watermark, polled time.Time
+	seen                       map[string]time.Time
 }
 
 type datedEvent struct {
@@ -88,6 +95,10 @@ func (s *Server) StreamEvents(req *pb.StreamEventsRequest, stream pb.TrackerAdap
 	if err != nil {
 		return err
 	}
+	interval := s.interval
+	if seconds := req.GetPollIntervalSeconds(); seconds > 0 {
+		interval = time.Duration(seconds) * time.Second
+	}
 	ctx, cancel := context.WithCancel(stream.Context())
 	defer cancel()
 	stop := context.AfterFunc(s.ctx, cancel)
@@ -102,7 +113,7 @@ func (s *Server) StreamEvents(req *pb.StreamEventsRequest, stream pb.TrackerAdap
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-s.after(s.interval):
+		case <-s.after(interval):
 		}
 	}
 }
@@ -112,6 +123,11 @@ func (s *Server) StreamEvents(req *pb.StreamEventsRequest, stream pb.TrackerAdap
 // ends the stream with UNAUTHENTICATED.
 func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time, send func(*pb.TrackerEvent) error) error {
 	s.mu.Lock()
+	for id, cur := range s.cursors {
+		if cur.polled.Before(now.Add(-cursorTTL)) {
+			delete(s.cursors, id)
+		}
+	}
 	var earliest time.Time
 	windows := make(map[string]time.Time, len(keys))
 	curs := make(map[string]*pollCursor, len(keys))
@@ -122,6 +138,7 @@ func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time,
 			cur = &pollCursor{started: now, watermark: now, seen: make(map[string]time.Time)}
 			s.cursors[id] = cur
 		}
+		cur.polled = now
 		curs[key] = cur
 		window := cur.watermark.Add(-overlap)
 		if cur.started.After(window) {
@@ -152,6 +169,9 @@ func (s *Server) poll(ctx context.Context, c conn, keys []string, now time.Time,
 		if seen {
 			continue
 		}
+		// Marked only once delivered: a parallel stream of the same key may send
+		// it too, which the orchestrator's inbound dedup absorbs; marking first
+		// could lose it when this send fails after the other stream skipped it.
 		if err := send(item.event); err != nil {
 			return err
 		}
@@ -329,25 +349,34 @@ func readPages[T any](ctx context.Context, c conn, path, field string, visit fun
 }
 
 // assignment reports a changelog entry that assigns the issue to the
-// technical user, unless the technical user made it.
+// technical user (ASSIGNED) or takes it away from it (UNASSIGNED), unless the
+// technical user made it.
 func (c conn) assignment(key string, ch change) *pb.TrackerEvent {
 	actor := c.actor(ch.Author)
 	if ch.ID == "" || actor == nil || c.isBot(ch.Author) {
 		return nil
 	}
 	for _, item := range ch.Items {
-		if !strings.EqualFold(item.Field, "assignee") && item.FieldID != "assignee" {
+		if (!strings.EqualFold(item.Field, "assignee") && item.FieldID != "assignee") || item.To == item.From {
 			continue
 		}
-		if item.To == "" || item.To == item.From {
+		kind, prefix := pb.TrackerEvent_ASSIGNED, "assign:"
+		switch {
+		case c.isBotRef(item.To):
+		case c.isBotRef(item.From):
+			kind, prefix = pb.TrackerEvent_UNASSIGNED, "unassign:"
+		default:
 			continue
 		}
-		if item.To == c.cred.BotID || strings.EqualFold(item.To, c.cred.BotName) {
-			project, _, _ := strings.Cut(key, "-")
-			return &pb.TrackerEvent{ExternalId: "assign:" + ch.ID, Kind: pb.TrackerEvent_ASSIGNED, TicketRef: key, ProjectKey: project, Actor: actor}
-		}
+		project, _, _ := strings.Cut(key, "-")
+		return &pb.TrackerEvent{ExternalId: prefix + ch.ID, Kind: kind, TicketRef: key, ProjectKey: project, Actor: actor}
 	}
 	return nil
+}
+
+// isBotRef tells whether a changelog user reference names the technical user.
+func (c conn) isBotRef(ref string) bool {
+	return ref != "" && (ref == c.cred.BotID || strings.EqualFold(ref, c.cred.BotName))
 }
 
 // commented reports every comment the technical user did not write (ruling

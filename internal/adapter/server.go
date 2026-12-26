@@ -27,6 +27,9 @@ type Config struct {
 	Deployment   string // "datacenter" or "cloud"
 	URL          string // datacenter only; cloud sites come from the connection
 	PollInterval time.Duration
+	// ClientID and ClientSecret are the OAuth app (Cloud: Atlassian 3LO,
+	// Data Center: incoming link); OAuth connect is offered only with both.
+	ClientID, ClientSecret string
 }
 
 type Server struct {
@@ -36,10 +39,14 @@ type Server struct {
 	cloud    bool
 	markup   Markup
 	interval time.Duration
-	now      func() time.Time
-	after    func(time.Duration) <-chan time.Time
-	ctx      context.Context
-	cancel   context.CancelFunc
+	// clientID and clientSecret are the OAuth app; empty disables OAuth connect.
+	clientID, clientSecret string
+	now                    func() time.Time
+	after                  func(time.Duration) <-chan time.Time
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+
+	noPublicURL sync.Once // logs once that no webhooks are registered
 
 	mu      sync.Mutex
 	cursors map[cursorKey]*pollCursor // read state per connection and project key
@@ -77,7 +84,8 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{http: client, markup: wikiMarkup{}, interval: cfg.PollInterval, now: time.Now, after: time.After,
+	s := &Server{http: client, markup: wikiMarkup{}, interval: cfg.PollInterval, clientID: cfg.ClientID, clientSecret: cfg.ClientSecret,
+		now: time.Now, after: time.After,
 		ctx: ctx, cancel: cancel, cursors: make(map[cursorKey]*pollCursor)}
 	switch cfg.Deployment {
 	case "cloud":
@@ -114,7 +122,8 @@ func (s *Server) GetCapabilities(context.Context, *pb.GetCapabilitiesRequest) (*
 	if s.cloud {
 		fields = cloudFields
 	}
-	return &pb.Capabilities{AdapterName: "jira", ContractVersion: "plugin.v1", SupportsStatusUpdate: true, ConnectFields: fields}, nil
+	return &pb.Capabilities{AdapterName: "jira", ContractVersion: "plugin.v1", SupportsStatusUpdate: true, SupportsConnectionWebhooks: true,
+		SupportsAppWebhooks: s.cloud && s.oauthEnabled(), SupportsOauthConnect: s.oauthEnabled(), ConnectFields: fields}, nil
 }
 
 func (s *Server) GetTicket(ctx context.Context, req *pb.GetTicketRequest) (*pb.Ticket, error) {
